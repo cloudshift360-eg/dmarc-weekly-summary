@@ -1,0 +1,120 @@
+{
+  "name": "DMARC Weekly Summary",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [1],
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "d2a20000-0001-4a1b-9c1d-000000000001",
+      "name": "Weekly Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "notes": "Monday 08:00 by default. Change the interval in the node if you want a different day or time."
+    },
+    {
+      "parameters": {
+        "mailbox": "INBOX/DMARC",
+        "format": "simple",
+        "downloadAttachments": true,
+        "dataPropertyAttachmentsPrefixName": "attachment_",
+        "options": {}
+      },
+      "id": "d2a20000-0002-4a1b-9c1d-000000000002",
+      "name": "Read DMARC Mailbox",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2.2,
+      "position": [220, 0],
+      "notes": "REPLACE_WITH_YOUR_IMAP_CREDENTIAL. Point Mailbox at the folder where DMARC reports arrive."
+    },
+    {
+      "parameters": {
+        "operation": "decompress",
+        "binaryPropertyName": "attachment_0",
+        "outputPrefix": ""
+      },
+      "id": "d2a20000-0003-4a1b-9c1d-000000000003",
+      "name": "Unzip Report",
+      "type": "n8n-nodes-base.compression",
+      "typeVersion": 1.1,
+      "position": [440, 0],
+      "notes": "DMARC aggregate reports usually arrive as .zip or .gz. This node expects the first attachment to be compressed."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Turn the decompressed report file into a text property the XML node can parse.\nconst results = [];\n\nfor (const item of $input.all()) {\n  const binaryKeys = Object.keys(item.binary || {});\n  if (binaryKeys.length === 0) continue;\n\n  const key = binaryKeys[0];\n  const file = item.binary[key];\n  const text = Buffer.from(file.data, 'base64').toString('utf8');\n\n  results.push({\n    json: {\n      file_name: file.fileName || key,\n      data: text\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "d2a20000-0004-4a1b-9c1d-000000000004",
+      "name": "Report File to Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 0],
+      "notes": "Takes the first attached file and exposes its content as the data field."
+    },
+    {
+      "parameters": {
+        "mode": "xmlToJson",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "id": "d2a20000-0005-4a1b-9c1d-000000000005",
+      "name": "Parse DMARC XML",
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [880, 0],
+      "notes": "Parses the DMARC aggregate report XML into JSON."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Group the parsed reports by domain and build one HTML digest.\nconst first = (v) => (Array.isArray(v) ? v[0] : v);\nconst str = (v) => {\n  const x = first(v);\n  return x === undefined || x === null ? '' : String(x);\n};\nconst num = (v) => {\n  const n = Number(first(v));\n  return Number.isFinite(n) ? n : 0;\n};\n\nconst byDomain = new Map();\nlet reportCount = 0;\nlet windowStart = null;\nlet windowEnd = null;\n\nfor (const item of $input.all()) {\n  const feedback = first(item.json.feedback) || item.json;\n  const published = first(feedback.policy_published) || {};\n  const domain = str(published.domain) || 'unknown domain';\n  const policy = str(published.p) || 'none';\n\n  const meta = first(feedback.report_metadata) || {};\n  const range = first(meta.date_range) || {};\n  const begin = num(range.begin);\n  const end = num(range.end);\n  if (begin && (windowStart === null || begin < windowStart)) windowStart = begin;\n  if (end && (windowEnd === null || end > windowEnd)) windowEnd = end;\n  reportCount += 1;\n\n  const rawRecords = feedback.record === undefined ? [] : feedback.record;\n  const records = Array.isArray(rawRecords) ? rawRecords : [rawRecords];\n\n  let entry = byDomain.get(domain);\n  if (!entry) {\n    entry = { domain: domain, policy: policy, messages: 0, passed: 0, failed: 0, failing: new Map() };\n    byDomain.set(domain, entry);\n  }\n\n  for (const record of records) {\n    const row = first(record.row) || {};\n    const evaluated = first(row.policy_evaluated) || {};\n    const count = num(row.count);\n    const ip = str(row.source_ip) || 'unknown source';\n\n    entry.messages += count;\n    if (str(evaluated.dkim) === 'pass' || str(evaluated.spf) === 'pass') {\n      entry.passed += count;\n    } else {\n      entry.failed += count;\n      entry.failing.set(ip, (entry.failing.get(ip) || 0) + count);\n    }\n  }\n}\n\nconst toDate = (unix) => (unix ? new Date(unix * 1000).toISOString().slice(0, 10) : 'unknown');\nconst rows = [];\nlet totalMessages = 0;\nlet totalFailed = 0;\n\nfor (const entry of Array.from(byDomain.values()).sort((a, b) => b.failed - a.failed)) {\n  totalMessages += entry.messages;\n  totalFailed += entry.failed;\n  const passRate = entry.messages === 0 ? 0 : Math.round((entry.passed / entry.messages) * 1000) / 10;\n  const worst = Array.from(entry.failing.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3);\n\n  rows.push({\n    domain: entry.domain,\n    policy: entry.policy,\n    messages: entry.messages,\n    passed: entry.passed,\n    failed: entry.failed,\n    pass_rate: passRate,\n    worst_sources: worst.map((w) => w[0] + ' (' + w[1] + ')').join(', ')\n  });\n}\n\nconst tableRows = rows.map((r) => '<tr><td>' + r.domain + '</td><td>' + r.policy + '</td><td>' + r.messages + '</td><td>' + r.passed + '</td><td>' + r.failed + '</td><td>' + r.pass_rate + '%</td><td>' + (r.worst_sources || '-') + '</td></tr>').join('');\n\nconst digestHtml = '<h2>DMARC weekly summary</h2>' +\n  '<p>Report window: ' + toDate(windowStart) + ' to ' + toDate(windowEnd) + '<br>' +\n  'Reports parsed: ' + reportCount + '<br>' +\n  'Messages counted: ' + totalMessages + '<br>' +\n  'Messages failing both DKIM and SPF: ' + totalFailed + '</p>' +\n  '<table border=\"1\" cellpadding=\"6\" cellspacing=\"0\">' +\n  '<tr><th>Domain</th><th>Policy</th><th>Messages</th><th>Passed</th><th>Failed</th><th>Pass rate</th><th>Top failing sources</th></tr>' +\n  tableRows + '</table>' +\n  '<p>Counts come from the aggregate reports in the mailbox. A message counts as passed when either DKIM or SPF passed in the report.</p>';\n\nreturn [{\n  json: {\n    week_of: toDate(windowStart),\n    report_count: reportCount,\n    total_messages: totalMessages,\n    total_failed: totalFailed,\n    domains: rows,\n    digest_html: digestHtml\n  }\n}];"
+      },
+      "id": "d2a20000-0006-4a1b-9c1d-000000000006",
+      "name": "Group by Domain",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 0],
+      "notes": "Totals messages, pass and fail counts and the worst source IPs per domain, then builds one HTML digest."
+    },
+    {
+      "parameters": {
+        "fromEmail": "REPLACE_WITH_FROM_ADDRESS",
+        "toEmail": "REPLACE_WITH_DIGEST_RECIPIENT",
+        "subject": "=DMARC weekly summary - {{ $json.week_of }}",
+        "emailFormat": "html",
+        "html": "={{ $json.digest_html }}",
+        "options": {}
+      },
+      "id": "d2a20000-0007-4a1b-9c1d-000000000007",
+      "name": "Send Weekly Digest",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.2,
+      "position": [1320, 0],
+      "notes": "REPLACE_WITH_YOUR_SMTP_CREDENTIAL. Set the from and to addresses."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Weekly Schedule": { "main": [[{ "node": "Read DMARC Mailbox", "type": "main", "index": 0 }]] },
+    "Read DMARC Mailbox": { "main": [[{ "node": "Unzip Report", "type": "main", "index": 0 }]] },
+    "Unzip Report": { "main": [[{ "node": "Report File to Text", "type": "main", "index": 0 }]] },
+    "Report File to Text": { "main": [[{ "node": "Parse DMARC XML", "type": "main", "index": 0 }]] },
+    "Parse DMARC XML": { "main": [[{ "node": "Group by Domain", "type": "main", "index": 0 }]] },
+    "Group by Domain": { "main": [[{ "node": "Send Weekly Digest", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}
